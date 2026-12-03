@@ -25,6 +25,7 @@ mod serving_resources;
 mod startup;
 mod study;
 mod systemone;
+mod thermal;
 mod wavfile;
 mod wire;
 
@@ -53,6 +54,11 @@ enum Command {
     Systemone {
         #[command(subcommand)]
         command: systemone::Command,
+    },
+    /// Replay a thermal and power trace through the guard's gate and breaker offline.
+    Thermal {
+        #[command(subcommand)]
+        command: thermal::Command,
     },
     /// Explicit bounded host resource observation and offline domain evidence.
     Resource {
@@ -164,6 +170,7 @@ fn print_json(value: &impl serde::Serialize) -> model::Result<()> {
 fn execute(cli: Cli) -> model::Result<u8> {
     match cli.command {
         Command::Systemone { command } => systemone::execute(command),
+        Command::Thermal { command } => thermal::execute(command),
         Command::Resource { command } => resources::execute(command),
         Command::Startup { command } => startup::execute(command),
         Command::Capacity { command } => capacity::execute(command),
@@ -179,14 +186,13 @@ fn execute(cli: Cli) -> model::Result<u8> {
         }
         Command::Baseline(options) => {
             let report = study::baseline(&options)?;
-            show_study(&report, options.json)
+            show_study(&report, options.json, Some(false))
         }
         Command::Check(options) => {
             let report = study::check(&options)?;
-            show_study(&report, options.json)
+            show_study(&report, options.json, Some(true))
         }
-        Command::Run(options) => show_summary(run::execute(&options)?, options.json)
-            .map(|complete| if complete { 0 } else { 2 }),
+        Command::Run(options) => show_summary(run::execute(&options)?, options.json),
         Command::Preflight(options) => {
             print_json(&run::preflight(&options)?)?;
             Ok(0)
@@ -228,8 +234,7 @@ fn execute(cli: Cli) -> model::Result<u8> {
             );
             Ok(0)
         }
-        Command::Resume { run, json } => show_summary(run::resume(&run, json)?, json)
-            .map(|complete| if complete { 0 } else { 2 }),
+        Command::Resume { run, json } => show_summary(run::resume(&run, json)?, json),
         Command::Microbench {
             command: MicrobenchCommand::Capture(options),
         } => {
@@ -313,7 +318,7 @@ fn execute(cli: Cli) -> model::Result<u8> {
                 || (!baseline.join("plan.json").exists() && !candidate.join("plan.json").exists())
             {
                 let report = study::compare(&baseline, &candidate, reference.as_deref());
-                return show_study(&report, json);
+                return show_study(&report, json, None);
             }
             let comparison = evidence::compare(&baseline, &candidate, reference.as_deref())?;
             if let Some(schedule) = &comparison.schedule {
@@ -420,16 +425,25 @@ fn execute(cli: Cli) -> model::Result<u8> {
         }
     }
 }
-fn show_study(report: &study::Report, json: bool) -> model::Result<u8> {
+fn show_study(report: &study::Report, json: bool, live_check: Option<bool>) -> model::Result<u8> {
     if json {
         print_json(report)?;
     } else {
         print!("{}", study::human(report));
     }
-    Ok(report.exit())
+    Ok(match live_check {
+        Some(is_check) => report.live_exit(is_check),
+        None => report.exit(),
+    })
 }
-fn show_summary(summary: run::Summary, json: bool) -> model::Result<bool> {
-    let complete = summary.status == "completed";
+fn show_summary(summary: run::Summary, json: bool) -> model::Result<u8> {
+    let code = if summary.status == "completed" {
+        0
+    } else if summary.status == thermal::STOPPED_STATUS {
+        thermal::EXIT
+    } else {
+        2
+    };
     if json {
         print_json(&summary)?;
     } else {
@@ -448,8 +462,11 @@ fn show_summary(summary: run::Summary, json: bool) -> model::Result<bool> {
                 "Continued sessions: client pool reset and cache/warmup continuity unverified; no uninterrupted timing comparison."
             );
         }
+        if let Some(thermal) = &summary.thermal {
+            print!("{}", thermal::format_run_summary(thermal));
+        }
     }
-    Ok(complete)
+    Ok(code)
 }
 fn main() -> std::process::ExitCode {
     let cli = match Cli::try_parse() {

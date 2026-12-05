@@ -511,6 +511,64 @@ fn apple_cltm_partial_preflight_still_blocks_a_hot_node_under_fail_open() {
 }
 
 #[test]
+fn apple_cltm_replay_stop_requires_a_baseline_on_the_cool_preflight_poll() {
+    let temp = Temp::new();
+    let stop = ["--thermal-on-gpu-cap", "stop", "--json"];
+    let cool = json!({"t_ms":1000,"temperature_c":70});
+    let baseline = json!({"capped_ticks":2,"uncapped_ticks":10});
+    let capped = json!({"capped_ticks":3,"uncapped_ticks":20});
+    let late = trace(
+        &temp,
+        "late.json",
+        json!([
+            {"t_ms":0,"temperature_c":80,"gpu_cltm":baseline},
+            cool,
+            {"t_ms":2000,"temperature_c":70,"gpu_cltm":baseline},
+            {"t_ms":3000,"temperature_c":70,"gpu_cltm":capped}
+        ]),
+    );
+    let rejected = replay(&late, &stop);
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("cool preflight sample"));
+
+    let recorded = replay(&late, &["--json"]);
+    successful(&recorded);
+    let receipt: Value = serde_json::from_slice(&recorded.stdout).unwrap();
+    assert_eq!(receipt["gpu_cltm_intervals"], 1);
+    assert_eq!(receipt["gpu_cltm_cap"]["first_at_s"], 3.0);
+
+    let cooled = trace(
+        &temp,
+        "cooled.json",
+        json!([
+            {"t_ms":0,"temperature_c":80},
+            {"t_ms":1000,"temperature_c":70,"gpu_cltm":baseline},
+            {"t_ms":2000,"temperature_c":70,"gpu_cltm":capped}
+        ]),
+    );
+    let tripped = replay(&cooled, &stop);
+    assert_eq!(tripped.status.code(), Some(4));
+    let receipt: Value = serde_json::from_slice(&tripped.stdout).unwrap();
+    assert_eq!(receipt["trip_reason"], "apple_gpu_cltm");
+    assert_eq!(receipt["trip"]["at_s"], 2.0);
+
+    let timed_out = replay(
+        &cooled,
+        &[
+            "--thermal-on-gpu-cap",
+            "stop",
+            "--thermal-cooldown-timeout-s",
+            "0",
+            "--json",
+        ],
+    );
+    assert_eq!(timed_out.status.code(), Some(4));
+    let receipt: Value = serde_json::from_slice(&timed_out.stdout).unwrap();
+    assert_eq!(receipt["trip_reason"], "preflight_cooldown_timeout");
+}
+
+#[test]
 fn apple_cltm_stop_requires_counter_coverage_in_replay_and_live_runs() {
     let temp = Temp::new();
     for samples in [

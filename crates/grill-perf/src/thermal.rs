@@ -22,7 +22,7 @@ pub const EXIT: u8 = 4;
 const TRACE_CAP: usize = 4 * 1024 * 1024;
 const SAMPLE_CAP: usize = 100_000;
 const SCOPE: &str = "offline replay of an operator-supplied trace; no sensor was read and no live run was guarded; sampled values are not peaks between samples";
-const NO_CLTM_COVERAGE: &str = "--thermal-on-gpu-cap stop requires GPU_CLTM counter coverage. Supply a counter-capable sensor or trace with a baseline and at least one measured interval.";
+const NO_CLTM_COVERAGE: &str = "--thermal-on-gpu-cap stop requires GPU_CLTM counter coverage. Supply a baseline on the cool preflight sample and at least one measured interval.";
 const COOL_FIRST: &str = "No request would be dispatched. Let every node fall to the pre-flight maximum, reduce concurrent GPU load on stacked or neighbouring nodes or improve their airflow, then retry; raise --thermal-cooldown-timeout-s only if a longer wait is acceptable.";
 const STOP_AND_COOL: &str = "In-flight requests would be cancelled and no further wave started. Let every node fall to the pre-flight maximum, reduce concurrent GPU load on stacked or neighbouring nodes or improve their airflow, then start a new capture in a fresh directory; evidence retained before the trip stays valid.";
 
@@ -485,6 +485,9 @@ pub fn replay(limits: &Limits, samples: &[Sample]) -> Result<Receipt> {
             end_c: sample.temperature_c,
         };
         if sample.temperature_c <= limits.thermal_preflight_max_c {
+            if limits.thermal_on_gpu_cap == GpuCapPolicy::Stop && sample.gpu_cltm.is_none() {
+                return Err(NO_CLTM_COVERAGE.into());
+            }
             preflight = Some((
                 record(if index == 0 { "cool" } else { "cooled" }),
                 index + 1,

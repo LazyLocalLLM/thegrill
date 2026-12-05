@@ -1,6 +1,6 @@
 //! Live sensor backends, pre-flight cooldown gate and background in-flight
 //! monitoring for `run`, `baseline`, `check` and `capacity run`.
-use super::{Breaker, Limits, Milli, Sample, Trip, nearest};
+use super::{Breaker, CltmCounters, Limits, Milli, Sample, Trip, is_zero, nearest};
 use crate::{
     model::{OrNull, Result},
     process,
@@ -25,7 +25,7 @@ pub const STOPPED_STATUS: &str = "stopped-by-thermal-guard";
 const LIVE_SCOPE: &str = "live sensor polling during collection; sampled values are not peaks between samples and do not replace hardware firmware protection";
 const LIVE_COOL_FIRST: &str = "No request was dispatched. Let every node fall to the pre-flight maximum, reduce concurrent GPU load on stacked or neighbouring nodes or improve their airflow, then retry; raise --thermal-cooldown-timeout-s only if a longer wait is acceptable.";
 const LIVE_STOP_AND_COOL: &str = "In-flight requests were cancelled and no further wave was started. Let every node fall to the pre-flight maximum, reduce concurrent GPU load on stacked or neighbouring nodes or improve their airflow, then start a new capture in a fresh directory; evidence retained before the trip stays valid.";
-const SENSOR_ERROR_RECOVERY: &str = "Check that the thermal sensor binary or command is reachable, exits 0 within --thermal-sensor-timeout-s, and prints temperature[, power]; pass --thermal-on-sensor-error fail-open only if running without thermal protection is acceptable.";
+const SENSOR_ERROR_RECOVERY: &str = "Check that the thermal sensor binary or command is reachable, exits 0 within --thermal-sensor-timeout-s, and returns a supported thermal reading; pass --thermal-on-sensor-error fail-open only if running without thermal protection is acceptable.";
 
 const DEFAULT_PREFLIGHT_MAX_C: i64 = 78_000;
 const DEFAULT_COOLDOWN_TIMEOUT_MS: i64 = 300_000;
@@ -60,7 +60,7 @@ pub struct GuardArgs {
     #[arg(long)]
     pub thermal_guard: bool,
     /// Custom sensor command to poll (repeatable; optional `LABEL=COMMAND` prefix for multi-node setups).
-    /// Prints `TEMP_C[,POWER_W]` per line; defaults to local `nvidia-smi`.
+    /// Accepts temperature/power CSV or one JSON GPU_CLTM snapshot; defaults to local nvidia-smi.
     #[arg(long, value_name = "CMD")]
     pub thermal_sensor_cmd: Vec<String>,
     /// Sensor polling interval in seconds (default 1).
@@ -230,6 +230,7 @@ impl GuardConfig {
 pub(crate) struct Reading {
     pub temperature_c: Milli,
     pub power_w: Option<Milli>,
+    pub gpu_cltm: Option<CltmCounters>,
 }
 
 pub(crate) trait Sensor: Send {
@@ -316,6 +317,24 @@ pub struct LivePreflight {
     pub end_c: Option<Milli>,
 }
 
+impl LivePreflight {
+    fn new(
+        outcome: &str,
+        polls: u64,
+        waited_ms: u64,
+        start_c: Option<Milli>,
+        end_c: Option<Milli>,
+    ) -> Self {
+        Self {
+            outcome: outcome.into(),
+            polls,
+            waited_s: Milli(waited_ms as i64),
+            start_c,
+            end_c,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveTrip {
@@ -327,12 +346,16 @@ pub struct LiveTrip {
     pub unit: Option<String>,
     pub window_s: Option<Milli>,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_cltm_delta: Option<CltmCounters>,
     pub recovery: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSummary {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gpu_cltm_intervals: u64,
     pub label: String,
     pub samples: u64,
     pub sensor_errors: u64,
@@ -377,6 +400,7 @@ pub enum PreflightOutcome {
 }
 
 struct NodeOutcome {
+    gpu_cltm_intervals: u64,
     label: String,
     samples: u64,
     sum: i128,
@@ -392,6 +416,7 @@ impl NodeOutcome {
     fn summary(&self) -> NodeSummary {
         let observed = self.samples > 0;
         NodeSummary {
+            gpu_cltm_intervals: self.gpu_cltm_intervals,
             label: self.label.clone(),
             samples: self.samples,
             sensor_errors: self.sensor_errors,
@@ -452,6 +477,7 @@ impl LiveMonitor {
             .map(|(label, handle)| match handle.join() {
                 Ok(outcome) => outcome,
                 Err(_) => NodeOutcome {
+                    gpu_cltm_intervals: 0,
                     label,
                     samples: 0,
                     sum: 0,
@@ -620,6 +646,31 @@ fn is_missing_power(text: &str) -> bool {
 
 pub(crate) fn parse_sensor_reading(bytes: &[u8]) -> Result<Reading> {
     let text = std::str::from_utf8(bytes).map_err(|_| "sensor output is not valid UTF-8")?;
+    if text.trim_start().starts_with('{') {
+        // JSON is one snapshot from one named sensor. Combining cumulative
+        // counters from different devices would make their deltas meaningless.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Snapshot {
+            temperature_c: Milli,
+            power_w: Option<Milli>,
+            gpu_cltm: CltmCounters,
+        }
+        let snapshot: Snapshot = serde_json::from_str(text)
+            .map_err(|error| format!("invalid GPU_CLTM snapshot: {error}"))?;
+        if !(-50_000..=150_000).contains(&snapshot.temperature_c.0)
+            || snapshot
+                .power_w
+                .is_some_and(|p| !(0..=100_000_000).contains(&p.0))
+        {
+            return Err("GPU_CLTM snapshot temperature or power outside sensor range".into());
+        }
+        return Ok(Reading {
+            temperature_c: snapshot.temperature_c,
+            power_w: snapshot.power_w,
+            gpu_cltm: Some(snapshot.gpu_cltm),
+        });
+    }
     let mut max_temp: Option<Milli> = None;
     let mut max_power: Option<Milli> = None;
     for raw_line in text.lines() {
@@ -656,6 +707,7 @@ pub(crate) fn parse_sensor_reading(bytes: &[u8]) -> Result<Reading> {
     Ok(Reading {
         temperature_c,
         power_w: max_power,
+        gpu_cltm: None,
     })
 }
 
@@ -674,14 +726,19 @@ fn poll_all_once(
     sensors: &mut [Box<dyn Sensor>],
     timeout: Duration,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Vec<Result<Reading>> {
+) -> Vec<Result<(Reading, Instant)>> {
+    let poll = |sensor: &mut Box<dyn Sensor>| {
+        sensor
+            .read(timeout, cancelled)
+            .map(|reading| (reading, Instant::now()))
+    };
     if sensors.len() == 1 {
-        return vec![sensors[0].read(timeout, cancelled)];
+        return vec![poll(&mut sensors[0])];
     }
     thread::scope(|scope| {
         let handles: Vec<_> = sensors
             .iter_mut()
-            .map(|sensor| scope.spawn(move || sensor.read(timeout, cancelled)))
+            .map(|sensor| scope.spawn(move || poll(sensor)))
             .collect();
         handles
             .into_iter()
@@ -709,14 +766,19 @@ fn sleep_until_interruptible(
     }
 }
 
-fn preflight_nodes(
-    sensors: &[Box<dyn Sensor>],
-    errors: &[(u64, Option<String>)],
-) -> Vec<NodeOutcome> {
+#[derive(Clone, Default)]
+struct SensorPreflight {
+    errors: u64,
+    last_error: Option<String>,
+    cltm: Option<(Instant, CltmCounters)>,
+}
+
+fn preflight_nodes(sensors: &[Box<dyn Sensor>], history: &[SensorPreflight]) -> Vec<NodeOutcome> {
     sensors
         .iter()
-        .zip(errors)
-        .map(|(sensor, (count, last))| NodeOutcome {
+        .zip(history)
+        .map(|(sensor, node)| NodeOutcome {
+            gpu_cltm_intervals: 0,
             label: sensor.label().to_owned(),
             samples: 0,
             sum: 0,
@@ -724,8 +786,8 @@ fn preflight_nodes(
             max: i64::MIN,
             max_power: None,
             max_ramp: None,
-            sensor_errors: *count,
-            last_sensor_error: last.clone(),
+            sensor_errors: node.errors,
+            last_sensor_error: node.last_error.clone(),
         })
         .collect()
 }
@@ -733,11 +795,11 @@ fn preflight_nodes(
 fn preflight_receipt(
     config: &GuardConfig,
     sensors: &[Box<dyn Sensor>],
-    errors: &[(u64, Option<String>)],
+    history: &[SensorPreflight],
     preflight: LivePreflight,
     trip: Option<LiveTrip>,
 ) -> RunReceipt {
-    build_receipt(config, preflight, preflight_nodes(sensors, errors), trip)
+    build_receipt(config, preflight, preflight_nodes(sensors, history), trip)
 }
 
 pub(crate) fn start_with_sensors(
@@ -751,18 +813,10 @@ pub(crate) fn start_with_sensors(
     let base_timeout = Duration::from_millis(config.sensor_timeout_s.0 as u64);
     let cooldown_ms = config.limits.thermal_cooldown_timeout_s.0 as u64;
     let cooldown_deadline = preflight_start + Duration::from_millis(cooldown_ms);
-    let mut errors: Vec<(u64, Option<String>)> = vec![(0, None); sensors.len()];
+    let mut history = vec![SensorPreflight::default(); sensors.len()];
     let mut polls = 0u64;
     let mut start_c: Option<Milli> = None;
     let mut end_c: Option<Milli> = None;
-    let make_preflight =
-        |outcome: &str, polls: u64, waited_ms: u64, start_c, end_c| LivePreflight {
-            outcome: outcome.into(),
-            polls,
-            waited_s: Milli(waited_ms as i64),
-            start_c,
-            end_c,
-        };
 
     let outcome_name = loop {
         let elapsed = || preflight_start.elapsed().as_millis().min(i64::MAX as u128) as u64;
@@ -770,8 +824,8 @@ pub(crate) fn start_with_sensors(
             return PreflightOutcome::Interrupted(preflight_receipt(
                 &config,
                 &sensors,
-                &errors,
-                make_preflight("interrupted", polls, elapsed(), start_c, end_c),
+                &history,
+                LivePreflight::new("interrupted", polls, elapsed(), start_c, end_c),
                 None,
             ));
         }
@@ -779,8 +833,8 @@ pub(crate) fn start_with_sensors(
             return PreflightOutcome::Deadline(preflight_receipt(
                 &config,
                 &sensors,
-                &errors,
-                make_preflight("budget_exhausted", polls, elapsed(), start_c, end_c),
+                &history,
+                LivePreflight::new("budget_exhausted", polls, elapsed(), start_c, end_c),
                 None,
             ));
         }
@@ -796,8 +850,8 @@ pub(crate) fn start_with_sensors(
             return PreflightOutcome::Interrupted(preflight_receipt(
                 &config,
                 &sensors,
-                &errors,
-                make_preflight("interrupted", polls, waited_ms, start_c, end_c),
+                &history,
+                LivePreflight::new("interrupted", polls, waited_ms, start_c, end_c),
                 None,
             ));
         }
@@ -805,8 +859,8 @@ pub(crate) fn start_with_sensors(
             return PreflightOutcome::Deadline(preflight_receipt(
                 &config,
                 &sensors,
-                &errors,
-                make_preflight("budget_exhausted", polls, waited_ms, start_c, end_c),
+                &history,
+                LivePreflight::new("budget_exhausted", polls, waited_ms, start_c, end_c),
                 None,
             ));
         }
@@ -816,7 +870,8 @@ pub(crate) fn start_with_sensors(
         for (index, result) in readings.into_iter().enumerate() {
             let label = sensors[index].label().to_owned();
             match result {
-                Ok(reading) => {
+                Ok((reading, finished)) => {
+                    history[index].cltm = reading.gpu_cltm.map(|c| (finished, c));
                     if hottest
                         .as_ref()
                         .is_none_or(|(_, max)| reading.temperature_c > *max)
@@ -825,8 +880,9 @@ pub(crate) fn start_with_sensors(
                     }
                 }
                 Err(error) => {
-                    errors[index].0 += 1;
-                    errors[index].1 = Some(error.clone());
+                    history[index].errors += 1;
+                    history[index].last_error = Some(error.clone());
+                    history[index].cltm = None;
                     if first_error.is_none() {
                         first_error = Some((label, error));
                     }
@@ -849,13 +905,14 @@ pub(crate) fn start_with_sensors(
                 unit: None,
                 window_s: None,
                 detail: Some(detail),
+                gpu_cltm_delta: None,
                 recovery: SENSOR_ERROR_RECOVERY.into(),
             };
             return PreflightOutcome::Blocked(preflight_receipt(
                 &config,
                 &sensors,
-                &errors,
-                make_preflight("blocked", polls, waited_ms, start_c, end_c),
+                &history,
+                LivePreflight::new("blocked", polls, waited_ms, start_c, end_c),
                 Some(trip),
             ));
         }
@@ -876,13 +933,14 @@ pub(crate) fn start_with_sensors(
                 unit: Some("c".into()),
                 window_s: None,
                 detail: None,
+                gpu_cltm_delta: None,
                 recovery: LIVE_COOL_FIRST.into(),
             };
             return PreflightOutcome::Blocked(preflight_receipt(
                 &config,
                 &sensors,
-                &errors,
-                make_preflight("blocked", polls, waited_ms, start_c, end_c),
+                &history,
+                LivePreflight::new("blocked", polls, waited_ms, start_c, end_c),
                 Some(trip),
             ));
         }
@@ -893,9 +951,9 @@ pub(crate) fn start_with_sensors(
     let waited_ms = preflight_start.elapsed().as_millis().min(i64::MAX as u128) as u64;
     PreflightOutcome::Ready(spawn_monitor(
         config,
-        make_preflight(outcome_name, polls, waited_ms, start_c, end_c),
+        LivePreflight::new(outcome_name, polls, waited_ms, start_c, end_c),
         sensors,
-        errors,
+        history,
         parent_cancelled,
         deadline,
     ))
@@ -955,7 +1013,7 @@ fn spawn_monitor(
     config: GuardConfig,
     preflight: LivePreflight,
     sensors: Vec<Box<dyn Sensor>>,
-    preflight_errors: Vec<(u64, Option<String>)>,
+    history: Vec<SensorPreflight>,
     parent_cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     deadline: Option<Instant>,
 ) -> LiveMonitor {
@@ -976,11 +1034,10 @@ fn spawn_monitor(
         deadline,
     });
     let mut handles = Vec::with_capacity(sensors.len());
-    for (sensor, (sensor_errors, last_sensor_error)) in sensors.into_iter().zip(preflight_errors) {
+    for (sensor, node) in sensors.into_iter().zip(history) {
         let label = sensor.label().to_owned();
         let shared = shared.clone();
-        let handle =
-            thread::spawn(move || sensor_loop(sensor, sensor_errors, last_sensor_error, &shared));
+        let handle = thread::spawn(move || sensor_loop(sensor, node, &shared));
         handles.push((label, handle));
     }
     LiveMonitor {
@@ -1005,20 +1062,26 @@ fn convert_trip(node: String, trip: Trip) -> LiveTrip {
         unit: Some(trip.unit.to_owned()),
         window_s: trip.window_s,
         detail: None,
+        gpu_cltm_delta: trip.gpu_cltm_delta,
         recovery: LIVE_STOP_AND_COOL.into(),
     }
 }
 
 fn sensor_loop(
     mut sensor: Box<dyn Sensor>,
-    mut sensor_errors: u64,
-    mut last_sensor_error: Option<String>,
+    node: SensorPreflight,
     shared: &WorkerShared,
 ) -> NodeOutcome {
     let label = sensor.label().to_owned();
     let poll_interval = Duration::from_millis(shared.config.poll_interval_s.0 as u64);
     let base_timeout = Duration::from_millis(shared.config.sensor_timeout_s.0 as u64);
-    let mut breaker = Breaker::new(&shared.config.limits);
+    let mut sensor_errors = node.errors;
+    let mut last_sensor_error = node.last_error;
+    let baseline = node.cltm.map(|(finished, counters)| {
+        let before_start = shared.origin.duration_since(finished).as_millis() as i64;
+        (-before_start, counters)
+    });
+    let mut breaker = Breaker::new(&shared.config.limits, baseline);
     let mut last_t_ms: Option<u64> = None;
 
     while !shared.stop_flag.load(Ordering::Acquire)
@@ -1045,20 +1108,32 @@ fn sensor_loop(
             break;
         }
         let elapsed_ms = shared.origin.elapsed().as_millis().min(i64::MAX as u128) as u64;
-        match result {
-            Ok(reading) => {
-                let t_ms = last_t_ms.map_or(elapsed_ms, |prev| elapsed_ms.max(prev + 1));
-                last_t_ms = Some(t_ms);
-                let sample = Sample {
-                    t_ms,
-                    temperature_c: reading.temperature_c,
-                    power_w: reading.power_w,
-                };
-                if let Some(trip) = breaker.observe(&sample) {
-                    shared.record_trip(convert_trip(label.clone(), trip));
-                    break;
+        let decision = result.and_then(|reading| {
+            let t_ms = last_t_ms.map_or(elapsed_ms, |prev| elapsed_ms.max(prev + 1));
+            last_t_ms = Some(t_ms);
+            let sample = Sample {
+                t_ms,
+                temperature_c: reading.temperature_c,
+                power_w: reading.power_w,
+                gpu_cltm: reading.gpu_cltm,
+            };
+            match breaker.observe(&sample) {
+                Err(error) if shared.config.on_sensor_error == SensorErrorPolicy::FailOpen => {
+                    // The counter interval is unusable, but temperature and power
+                    // can still trip their own thresholds on this same poll.
+                    sensor_errors += 1;
+                    last_sensor_error = Some(error);
+                    Ok(breaker.observe_thresholds(&sample))
                 }
+                decision => decision,
             }
+        });
+        match decision {
+            Ok(Some(trip)) => {
+                shared.record_trip(convert_trip(label.clone(), trip));
+                break;
+            }
+            Ok(None) => {}
             Err(error) => {
                 sensor_errors += 1;
                 last_sensor_error = Some(error.clone());
@@ -1072,6 +1147,7 @@ fn sensor_loop(
                         unit: None,
                         window_s: None,
                         detail: Some(error),
+                        gpu_cltm_delta: None,
                         recovery: SENSOR_ERROR_RECOVERY.into(),
                     });
                     break;
@@ -1082,6 +1158,7 @@ fn sensor_loop(
     }
 
     NodeOutcome {
+        gpu_cltm_intervals: breaker.gpu_cltm_intervals,
         label,
         samples: breaker.samples,
         sum: breaker.sum,
@@ -1161,8 +1238,12 @@ fn build_receipt(
 pub fn format_run_summary(receipt: &RunReceipt) -> String {
     let mut text = String::new();
     if let Some(trip) = &receipt.trip {
-        match (trip.observed, trip.limit, trip.unit.as_deref()) {
-            (Some(observed), Some(limit), Some(unit)) => text.push_str(&format!(
+        match (trip.gpu_cltm_delta, trip.observed, trip.limit, trip.unit.as_deref()) {
+            (Some(delta), _, _, _) => text.push_str(&format!(
+                "Thermal guard TRIPPED ({}): {} at {} s: {}\nRecovery: {}\n",
+                trip.node, trip.reason, trip.at_s, delta.observation(trip.window_s), trip.recovery
+            )),
+            (None, Some(observed), Some(limit), Some(unit)) => text.push_str(&format!(
                 "Thermal guard TRIPPED ({}): {} at {} s: observed {} {unit}, limit {} {unit}\nRecovery: {}\n",
                 trip.node, trip.reason, trip.at_s, observed, limit, trip.recovery
             )),

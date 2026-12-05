@@ -1495,7 +1495,7 @@ Before the first wave, the guard waits until every configured sensor is at or
 below `--thermal-preflight-max-c` (or fails without sending workload traffic if
 the cooldown timeout expires). In flight, one background thread per sensor polls
 with a hard process-group timeout and immediately cancels active requests if a
-ceiling or armed ramp limit trips. Each sensor command prints `TEMP_C[,POWER_W]`
+ceiling or armed ramp limit trips. A CSV sensor command prints `TEMP_C[,POWER_W]`
 per line (matching `nvidia-smi --query-gpu=temperature.gpu,power.draw --format=csv,noheader,nounits`);
 when a sensor emits multiple lines, the hottest temperature and highest power
 reading are used.
@@ -1511,6 +1511,47 @@ grill-perf thermal replay trace.json --json
 
 Sampled readings are not peaks between polls and do not replace hardware
 firmware protection.
+
+### Apple Silicon GPU throttling
+
+On the Mac serving the model, use the Xcode Command Line Tools to build the
+optional [read-only Apple probe](../../tools/apple-gpu-thermal.c) from the repository root.
+
+```sh
+cc -std=c11 -O2 tools/apple-gpu-thermal.c -framework CoreFoundation -framework IOKit -lIOReport -o apple-gpu-thermal
+./apple-gpu-thermal
+```
+
+Add `--thermal-sensor-cmd 'mac=./apple-gpu-thermal'` to the capture when running
+from that directory. For a remote server, run the probe on the serving Mac
+through the existing labeled sensor-command mechanism. It reads the hottest
+`PMU tdie*` temperature and the private IOReport channel `GPU_CLTM` without
+administrator privileges. It requires both readings and returns a sensor error
+if either is unavailable. To guard wattage as well, use a sensor that supplies power.
+
+A JSON sensor command emits one object per poll.
+
+```json
+{"temperature_c":75.1,"gpu_cltm":{"capped_ticks":210,"uncapped_ticks":1790}}
+```
+
+The two unsigned counters are **cumulative**, in the same hardware ticks.
+The probe sums named `P<number>` states into capped ticks and `NO_CLTM` and
+`OFF` into uncapped ticks. JSON probes may also supply `power_w`. In offline
+v1 replay, add the same `gpu_cltm` object to each timestamped temperature sample.
+If the source stores *interval* residencies, sum every interval before resampling.
+
+The guard uses the last cool preflight reading as the baseline so a historical
+cap cannot trip a new run. In flight, any positive capped delta trips
+`apple_gpu_cltm` (exit 4), even below the ramp arming temperature and even if
+the cap has already cleared by the next poll. The receipt gives the poll end
+(`at_s`), approximate interval length (`window_s`), the capped percentage,
+and both exact deltas (`gpu_cltm_delta`). `gpu_cltm_intervals` counts valid
+intervals in a replay or live node summary. A stalled, decreasing or missing
+counter after a baseline follows the live sensor-error policy. Offline replay
+rejects the unmeasurable interval. Each labeled probe has its own baseline.
+Coverage ends at the last completed poll. A cap applies to the whole host,
+so overlapping requests can share it. Its onset lies within the reported interval.
 
 ## Deployment declarations and privacy
 

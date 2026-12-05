@@ -17,6 +17,7 @@ fn sample(t_ms: u64, temperature: i64, power: Option<i64>) -> Sample {
         t_ms,
         temperature_c: Milli(temperature),
         power_w: power.map(Milli),
+        gpu_cltm: None,
     }
 }
 
@@ -26,6 +27,28 @@ fn steady(temperatures: &[i64], step_ms: u64) -> Vec<Sample> {
         .enumerate()
         .map(|(index, temperature)| sample(index as u64 * step_ms, *temperature, None))
         .collect()
+}
+
+#[test]
+fn apple_cltm_first_live_interval_includes_the_nodes_preflight_sample() {
+    // This probe finished 300 ms before the last node opened the gate.
+    let limits = limits();
+    let prior = CltmCounters {
+        capped_ticks: 20,
+        uncapped_ticks: 80,
+    };
+    let mut breaker = Breaker::new(&limits, Some((-300, prior)));
+    let mut first = sample(50, 85_000, None);
+    first.gpu_cltm = Some(CltmCounters {
+        capped_ticks: 21,
+        uncapped_ticks: 99,
+    });
+    let trip = breaker.observe(&first).unwrap().unwrap();
+    assert_eq!(trip.reason, "apple_gpu_cltm");
+    assert_eq!(trip.at_s, Milli(50));
+    assert_eq!(trip.window_s, Some(Milli(350)));
+    assert_eq!(trip.observed, Milli(5_000));
+    assert_eq!(breaker.max, 85_000);
 }
 
 /// Reconstructed from the two recorded endpoints, 49 W / 80 C and 68.9 W / 85 C
@@ -261,6 +284,7 @@ fn reading(temp_c: i64, power_w: Option<i64>) -> Result<live::Reading> {
     Ok(live::Reading {
         temperature_c: Milli(temp_c),
         power_w: power_w.map(Milli),
+        gpu_cltm: None,
     })
 }
 
@@ -285,6 +309,7 @@ fn sensor_csv_parser_handles_nvidia_smi_variants_and_rejects_bad_output() {
         live::Reading {
             temperature_c: Milli(74_000),
             power_w: Some(Milli(48_500)),
+            gpu_cltm: None,
         }
     );
     assert_eq!(
@@ -292,6 +317,7 @@ fn sensor_csv_parser_handles_nvidia_smi_variants_and_rejects_bad_output() {
         live::Reading {
             temperature_c: Milli(74_250),
             power_w: None,
+            gpu_cltm: None,
         }
     );
     assert_eq!(
@@ -299,6 +325,7 @@ fn sensor_csv_parser_handles_nvidia_smi_variants_and_rejects_bad_output() {
         live::Reading {
             temperature_c: Milli(79_500),
             power_w: Some(Milli(62_750)),
+            gpu_cltm: None,
         }
     );
     assert_eq!(
@@ -306,6 +333,7 @@ fn sensor_csv_parser_handles_nvidia_smi_variants_and_rejects_bad_output() {
         live::Reading {
             temperature_c: Milli(63_126),
             power_w: None,
+            gpu_cltm: None,
         }
     );
     for bad in [
@@ -321,6 +349,27 @@ fn sensor_csv_parser_handles_nvidia_smi_variants_and_rejects_bad_output() {
         b"70, 200000\n",
     ] {
         assert!(live::parse_sensor_reading(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn apple_cltm_probe_requires_complete_unsigned_single_sensor_counters() {
+    let snapshot = live::parse_sensor_reading(br#"{"temperature_c":75.125,"power_w":170,"gpu_cltm":{"capped_ticks":9,"uncapped_ticks":91}}"#).unwrap();
+    assert_eq!(snapshot.temperature_c, Milli(75_125));
+    assert_eq!(snapshot.power_w, Some(Milli(170_000)));
+    assert_eq!(snapshot.gpu_cltm.unwrap().capped_ticks, 9);
+    for malformed in [
+        r#"{"temperature_c":70}"#,
+        r#"{"temperature_c":70,"gpu_cltm":{"uncapped_ticks":3}}"#,
+        r#"{"temperature_c":70,"gpu_cltm":{"capped_ticks":1.5,"uncapped_ticks":3}}"#,
+        r#"{"temperature_c":70,"gpu_cltm":{"capped_ticks":0,"uncapped_ticks":3,"extra":1}}"#,
+        r#"{"temperature_c":151,"gpu_cltm":{"capped_ticks":0,"uncapped_ticks":3}}"#,
+        r#"{"temperature_c":70,"power_w":-1,"gpu_cltm":{"capped_ticks":0,"uncapped_ticks":3}}"#,
+    ] {
+        assert!(
+            live::parse_sensor_reading(malformed.as_bytes()).is_err(),
+            "{malformed}"
+        );
     }
 }
 

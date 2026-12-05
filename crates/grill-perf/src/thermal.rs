@@ -22,6 +22,7 @@ pub const EXIT: u8 = 4;
 const TRACE_CAP: usize = 4 * 1024 * 1024;
 const SAMPLE_CAP: usize = 100_000;
 const SCOPE: &str = "offline replay of an operator-supplied trace; no sensor was read and no live run was guarded; sampled values are not peaks between samples";
+const NO_CLTM_COVERAGE: &str = "--thermal-on-gpu-cap stop requires GPU_CLTM counter coverage. Supply a counter-capable sensor or trace with a baseline and at least one measured interval.";
 const COOL_FIRST: &str = "No request would be dispatched. Let every node fall to the pre-flight maximum, reduce concurrent GPU load on stacked or neighbouring nodes or improve their airflow, then retry; raise --thermal-cooldown-timeout-s only if a longer wait is acceptable.";
 const STOP_AND_COOL: &str = "In-flight requests would be cancelled and no further wave started. Let every node fall to the pre-flight maximum, reduce concurrent GPU load on stacked or neighbouring nodes or improve their airflow, then start a new capture in a fresh directory; evidence retained before the trip stays valid.";
 
@@ -512,6 +513,12 @@ pub fn replay(limits: &Limits, samples: &[Sample]) -> Result<Receipt> {
         if tripped.is_some() {
             break;
         }
+    }
+    if tripped.is_none()
+        && limits.thermal_on_gpu_cap == GpuCapPolicy::Stop
+        && breaker.gpu_cltm_intervals == 0
+    {
+        return Err(NO_CLTM_COVERAGE.into());
     }
     let observed = breaker.samples > 0;
     Ok(Receipt {

@@ -288,7 +288,7 @@ fn reading(temp_c: i64, power_w: Option<i64>) -> Result<live::Reading> {
     Ok(live::Reading {
         temperature_c: Milli(temp_c),
         power_w: power_w.map(Milli),
-        gpu_cltm: None,
+        gpu_cltm: Ok(None),
     })
 }
 
@@ -313,7 +313,7 @@ fn sensor_csv_parser_handles_nvidia_smi_variants_and_rejects_bad_output() {
         live::Reading {
             temperature_c: Milli(74_000),
             power_w: Some(Milli(48_500)),
-            gpu_cltm: None,
+            gpu_cltm: Ok(None),
         }
     );
     assert_eq!(
@@ -321,7 +321,7 @@ fn sensor_csv_parser_handles_nvidia_smi_variants_and_rejects_bad_output() {
         live::Reading {
             temperature_c: Milli(74_250),
             power_w: None,
-            gpu_cltm: None,
+            gpu_cltm: Ok(None),
         }
     );
     assert_eq!(
@@ -329,7 +329,7 @@ fn sensor_csv_parser_handles_nvidia_smi_variants_and_rejects_bad_output() {
         live::Reading {
             temperature_c: Milli(79_500),
             power_w: Some(Milli(62_750)),
-            gpu_cltm: None,
+            gpu_cltm: Ok(None),
         }
     );
     assert_eq!(
@@ -337,7 +337,7 @@ fn sensor_csv_parser_handles_nvidia_smi_variants_and_rejects_bad_output() {
         live::Reading {
             temperature_c: Milli(63_126),
             power_w: None,
-            gpu_cltm: None,
+            gpu_cltm: Ok(None),
         }
     );
     for bad in [
@@ -361,12 +361,18 @@ fn apple_cltm_probe_requires_complete_unsigned_single_sensor_counters() {
     let snapshot = live::parse_sensor_reading(br#"{"temperature_c":75.125,"power_w":170,"gpu_cltm":{"capped_ticks":9,"uncapped_ticks":91}}"#).unwrap();
     assert_eq!(snapshot.temperature_c, Milli(75_125));
     assert_eq!(snapshot.power_w, Some(Milli(170_000)));
-    assert_eq!(snapshot.gpu_cltm.unwrap().capped_ticks, 9);
+    assert_eq!(snapshot.gpu_cltm.unwrap().unwrap().capped_ticks, 9);
     for malformed in [
         r#"{"temperature_c":70}"#,
         r#"{"temperature_c":70,"gpu_cltm":{"uncapped_ticks":3}}"#,
         r#"{"temperature_c":70,"gpu_cltm":{"capped_ticks":1.5,"uncapped_ticks":3}}"#,
         r#"{"temperature_c":70,"gpu_cltm":{"capped_ticks":0,"uncapped_ticks":3,"extra":1}}"#,
+    ] {
+        let partial = live::parse_sensor_reading(malformed.as_bytes()).unwrap();
+        assert!(partial.gpu_cltm.is_err(), "{malformed}");
+        assert_eq!(partial.temperature_c, Milli(70_000));
+    }
+    for malformed in [
         r#"{"temperature_c":151,"gpu_cltm":{"capped_ticks":0,"uncapped_ticks":3}}"#,
         r#"{"temperature_c":70,"power_w":-1,"gpu_cltm":{"capped_ticks":0,"uncapped_ticks":3}}"#,
     ] {
@@ -463,7 +469,7 @@ fn multi_node_mock_sensors_cool_down_and_trip_per_node() {
         .unwrap();
     });
     assert!(monitor.tripped());
-    let receipt = monitor.finish();
+    let receipt = monitor.finish(true);
     assert_eq!(receipt.preflight.outcome, "cooled");
     assert_eq!(receipt.preflight.polls, 2);
     assert_eq!(receipt.preflight.start_c, Some(Milli(80_000)));
@@ -504,7 +510,7 @@ fn sensor_error_policies_and_preflight_interruption_behave_deterministically() {
     match live::start_with_sensors(open, failing, std::sync::Arc::new(|| false), None) {
         PreflightOutcome::Ready(monitor) => {
             std::thread::sleep(std::time::Duration::from_millis(80));
-            let receipt = monitor.finish();
+            let receipt = monitor.finish(true);
             assert!(!receipt.tripped);
             assert_eq!(receipt.preflight.outcome, "degraded");
             assert!(receipt.sensor_errors >= 1);

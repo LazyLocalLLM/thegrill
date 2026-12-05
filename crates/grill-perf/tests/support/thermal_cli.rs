@@ -307,6 +307,8 @@ fn apple_cltm_live_uses_the_last_preflight_baseline_and_retains_the_trip() {
         &[
             "--thermal-sensor-cmd",
             &format!("mac={sensor}"),
+            "--thermal-sensor-cmd",
+            "room=echo 70",
             "--thermal-on-gpu-cap",
             "stop",
             "--thermal-poll-interval-s",
@@ -389,6 +391,183 @@ fn apple_cltm_live_counter_reset_obeys_the_selected_error_policy() {
                 .contains("decreased")
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apple_probe_requires_a_valid_temperature_from_every_detected_die() {
+    let temp = Temp::new();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/apple-gpu-thermal.c");
+    let binary = temp.path("test-apple-gpu-thermal");
+    let build = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+        .arg(fixture)
+        .args([
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "IOKit",
+            "-lIOReport",
+            "-o",
+        ])
+        .arg(&binary)
+        .output()
+        .unwrap();
+    successful(&build);
+    successful(&Command::new(binary).output().unwrap());
+}
+
+#[test]
+fn apple_cltm_partial_json_keeps_live_thresholds_under_fail_open() {
+    for (policy, partial, reason) in [
+        (
+            "fail-open",
+            r#"{"temperature_c":85}"#,
+            "temperature_ceiling",
+        ),
+        (
+            "fail-open",
+            r#"{"temperature_c":70,"power_w":120,"gpu_cltm":null}"#,
+            "power_ceiling",
+        ),
+        (
+            "fail-open",
+            r#"{"temperature_c":85,"gpu_cltm":{"capped_ticks":8}}"#,
+            "temperature_ceiling",
+        ),
+        ("fail-closed", r#"{"temperature_c":85}"#, "sensor_error"),
+    ] {
+        let temp = Temp::new();
+        let server = Server::new(slow_streaming);
+        let sensor = scripted_sensor(
+            &temp,
+            "partial",
+            &[
+                r#"{"temperature_c":70,"gpu_cltm":{"capped_ticks":1,"uncapped_ticks":10}}"#,
+                partial,
+            ],
+        );
+        let output = run_with_flags(
+            &temp,
+            &server,
+            "partial-run",
+            &workload(1, 0, 1),
+            &[
+                "--thermal-sensor-cmd",
+                &sensor,
+                "--thermal-poll-interval-s",
+                "0.05",
+                "--thermal-on-sensor-error",
+                policy,
+                "--power-abort-w",
+                "100",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(4));
+        let receipt = value(temp.path("partial-run").join("run.json"));
+        assert_eq!(receipt["thermal"]["trip_reason"], reason);
+        assert_eq!(receipt["thermal"]["sensor_errors"], 1);
+        if policy == "fail-open" {
+            let partial: Value = serde_json::from_str(partial).unwrap();
+            assert_eq!(
+                receipt["thermal"]["max_c"].as_f64(),
+                partial["temperature_c"].as_f64()
+            );
+            assert_eq!(
+                receipt["thermal"]["max_power_w"].as_f64(),
+                partial["power_w"].as_f64()
+            );
+        }
+    }
+}
+
+#[test]
+fn apple_cltm_partial_preflight_still_blocks_a_hot_node_under_fail_open() {
+    let temp = Temp::new();
+    let server = Server::new(normal);
+    let output = run_with_flags(
+        &temp,
+        &server,
+        "hot-preflight",
+        &workload(1, 0, 1),
+        &[
+            "--thermal-sensor-cmd",
+            r#"mac=echo '{"temperature_c":85,"gpu_cltm":null}'"#,
+            "--thermal-on-sensor-error",
+            "fail-open",
+            "--thermal-cooldown-timeout-s",
+            "0",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(4));
+    let receipt = value(temp.path("hot-preflight").join("run.json"));
+    assert_eq!(
+        receipt["thermal"]["trip_reason"],
+        "preflight_cooldown_timeout"
+    );
+    assert_eq!(receipt["thermal"]["preflight"]["end_c"], 85.0);
+    assert_eq!(receipt["thermal"]["sensor_errors"], 1);
+    assert_eq!(server.count.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn apple_cltm_stop_requires_counter_coverage_in_replay_and_live_runs() {
+    let temp = Temp::new();
+    for samples in [
+        json!([{"t_ms":0,"temperature_c":70},{"t_ms":1000,"temperature_c":71}]),
+        json!([{"t_ms":0,"temperature_c":70,"gpu_cltm":{"capped_ticks":1,"uncapped_ticks":9}}]),
+    ] {
+        let trace = trace(&temp, "uncovered.json", samples);
+        successful(&replay(&trace, &["--json"]));
+        let stopped = replay(&trace, &["--thermal-on-gpu-cap", "stop", "--json"]);
+        assert_eq!(stopped.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&stopped.stderr).contains("requires GPU_CLTM counter coverage")
+        );
+    }
+
+    let server = Server::new(normal);
+    let stopped = run_with_flags(
+        &temp,
+        &server,
+        "no-baseline",
+        &workload(1, 0, 1),
+        &[
+            "--thermal-sensor-cmd",
+            "temp=echo 70",
+            "--thermal-on-gpu-cap",
+            "stop",
+        ],
+    );
+    assert_eq!(stopped.status.code(), Some(4));
+    let live = value(temp.path("no-baseline").join("run.json"));
+    assert_eq!(live["thermal"]["trip_reason"], "gpu_cltm_unobserved");
+    assert_eq!(live["thermal"]["preflight"]["outcome"], "blocked");
+    assert_eq!(server.count.load(Ordering::SeqCst), 0);
+
+    let fixed =
+        r#"apple=echo '{"temperature_c":70,"gpu_cltm":{"capped_ticks":0,"uncapped_ticks":2}}'"#;
+    let stopped = run_with_flags(
+        &temp,
+        &server,
+        "no-interval",
+        &workload(1, 0, 1),
+        &[
+            "--thermal-sensor-cmd",
+            "temp=echo 70",
+            "--thermal-sensor-cmd",
+            fixed,
+            "--thermal-on-gpu-cap",
+            "stop",
+            "--thermal-on-sensor-error",
+            "fail-open",
+        ],
+    );
+    assert_eq!(stopped.status.code(), Some(4));
+    let live = value(temp.path("no-interval").join("run.json"));
+    assert_eq!(live["thermal"]["trip_reason"], "gpu_cltm_unobserved");
+    assert_eq!(live["thermal"]["preflight"]["outcome"], "cool");
+    assert_eq!(server.count.load(Ordering::SeqCst), 1);
 }
 
 fn write_script(temp: &Temp, name: &str, body: &str) -> PathBuf {

@@ -1527,8 +1527,12 @@ Add `--thermal-sensor-cmd 'mac=./apple-gpu-thermal'` to the capture when running
 from that directory. For a remote server, run the probe on the serving Mac
 through the existing labeled sensor-command mechanism. It reads the hottest
 `PMU tdie*` temperature and the private IOReport channel `GPU_CLTM` without
-administrator privileges. It requires both readings and returns a sensor error
-if either is unavailable. To guard wattage as well, use a sensor that supplies power.
+administrator privileges. Every detected die must return a valid temperature.
+A missing or invalid die reading fails the poll. If just the counter is unavailable,
+the probe returns the temperature with `gpu_cltm: null`. This counts as a sensor
+error. Under `--thermal-on-sensor-error fail-open`, valid temperature and power
+readings still enforce their limits on that poll. To guard wattage as well, use a
+sensor that supplies power.
 
 A JSON sensor command emits one object per poll.
 
@@ -1545,7 +1549,12 @@ If the source stores *interval* residencies, sum every interval before resamplin
 By default the probe **records throttling and continues**. For comparisons that
 require an uncapped GPU, add `--thermal-on-gpu-cap stop` to stop the benchmark
 at the first poll showing new capped time (exit 4, reason `apple_gpu_cltm`).
-The same option works with `thermal replay`. Both policies enforce the
+Live stop mode requires a counter baseline from at least one sensor before sending
+requests. If an otherwise completed run has zero measured counter intervals, its
+receipt reports `gpu_cltm_unobserved` and the CLI exits 4. Temperature-only nodes
+can still participate alongside a counter-capable node. An otherwise clear offline
+replay with zero measured intervals rejects stop mode as unusable input (exit 1).
+Both policies enforce the
 temperature, ramp, and configured power ceilings. On a simultaneous cap and
 threshold crossing, `record` reports the threshold as the stop reason and
 `stop` reports the cap.

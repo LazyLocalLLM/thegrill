@@ -86,6 +86,26 @@ static bool gpu_cltm(uint64_t *capped, uint64_t *uncapped) {
     return ok;
 }
 
+static double hottest_die_in(CFArrayRef services) {
+    double hottest = NAN;
+    for (CFIndex i = 0; services && i < CFArrayGetCount(services); i++) {
+        CFTypeRef service = CFArrayGetValueAtIndex(services, i);
+        CFTypeRef name = IOHIDServiceClientCopyProperty(service, CFSTR("Product"));
+        bool die = name && CFGetTypeID(name) == CFStringGetTypeID()
+            && CFStringHasPrefix(name, CFSTR("PMU tdie"));
+        if (name) CFRelease(name);
+        if (!die) continue;
+        const int temperature_event = 15;
+        CFTypeRef event = IOHIDServiceClientCopyEvent(service, temperature_event, 0, 0);
+        if (!event) return NAN;
+        double value = IOHIDEventGetFloatValue(event, temperature_event << 16);
+        CFRelease(event);
+        if (!isfinite(value) || value <= 0 || value > 150) return NAN;
+        hottest = fmax(hottest, value);
+    }
+    return hottest;
+}
+
 static double hottest_die(void) {
     CFTypeRef client = IOHIDEventSystemClientCreate(kCFAllocatorDefault);
     if (!client) return NAN;
@@ -102,22 +122,7 @@ static double hottest_die(void) {
         IOHIDEventSystemClientSetMatching(client, matching);
         services = IOHIDEventSystemClientCopyServices(client);
     }
-    double hottest = NAN;
-    for (CFIndex i = 0; services && i < CFArrayGetCount(services); i++) {
-        CFTypeRef service = CFArrayGetValueAtIndex(services, i);
-        CFTypeRef name = IOHIDServiceClientCopyProperty(service, CFSTR("Product"));
-        bool die = name && CFGetTypeID(name) == CFStringGetTypeID()
-            && CFStringHasPrefix(name, CFSTR("PMU tdie"));
-        if (name) CFRelease(name);
-        if (!die) continue;
-        const int temperature_event = 15;
-        CFTypeRef event = IOHIDServiceClientCopyEvent(service, temperature_event, 0, 0);
-        if (event) {
-            double value = IOHIDEventGetFloatValue(event, temperature_event << 16);
-            if (isfinite(value) && value > 0 && value <= 150) hottest = fmax(hottest, value);
-            CFRelease(event);
-        }
-    }
+    double hottest = hottest_die_in(services);
     if (services) CFRelease(services);
     if (matching) CFRelease(matching);
     if (page_num) CFRelease(page_num);
@@ -128,14 +133,16 @@ static double hottest_die(void) {
 
 int main(void) {
     uint64_t capped = 0, uncapped = 0;
-    if (!gpu_cltm(&capped, &uncapped)) {
-        fputs("GPU_CLTM residency counters unavailable or unrecognized\n", stderr);
-        return 1;
-    }
+    bool have_counters = gpu_cltm(&capped, &uncapped);
     double temperature = hottest_die();
     if (!isfinite(temperature)) {
         fputs("PMU die temperature unavailable\n", stderr);
         return 1;
+    }
+    if (!have_counters) {
+        // Keep a valid temperature available to a guard running fail-open.
+        printf("{\"temperature_c\":%.3f,\"gpu_cltm\":null}\n", temperature);
+        return 0;
     }
     printf("{\"temperature_c\":%.3f,\"gpu_cltm\":{\"capped_ticks\":%" PRIu64
            ",\"uncapped_ticks\":%" PRIu64 "}}\n", temperature, capped, uncapped);

@@ -2,6 +2,7 @@ use super::*;
 
 fn limits() -> Limits {
     Limits {
+        thermal_on_gpu_cap: GpuCapPolicy::Record,
         thermal_preflight_max_c: Milli(78_000),
         thermal_cooldown_timeout_s: Milli(300_000),
         thermal_abort_c: Milli(82_000),
@@ -32,7 +33,10 @@ fn steady(temperatures: &[i64], step_ms: u64) -> Vec<Sample> {
 #[test]
 fn apple_cltm_first_live_interval_includes_the_nodes_preflight_sample() {
     // This probe finished 300 ms before the last node opened the gate.
-    let limits = limits();
+    let limits = Limits {
+        thermal_on_gpu_cap: GpuCapPolicy::Stop,
+        ..limits()
+    };
     let prior = CltmCounters {
         capped_ticks: 20,
         uncapped_ticks: 80,

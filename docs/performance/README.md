@@ -1485,6 +1485,7 @@ unchanged.
 |---|---|---|
 | Enable with default local `nvidia-smi` | `--thermal-guard` | off |
 | Custom or multi-node sensor command (repeatable, optional `LABEL=COMMAND`) | `--thermal-sensor-cmd` | local `nvidia-smi` |
+| When a sensor reports [Apple GPU throttling](#apple-silicon-gpu-throttling) | `--thermal-on-gpu-cap record\|stop` | `record` |
 | Sensor poll interval / hard per-poll timeout | `--thermal-poll-interval-s` / `--thermal-sensor-timeout-s` | `1` s / `5` s |
 | Missing, failing or timed-out sensor policy | `--thermal-on-sensor-error` | `fail-closed` (`fail-open` optional) |
 | Pre-flight ceiling and cooldown wait (`0` fails immediately) | `--thermal-preflight-max-c` / `--thermal-cooldown-timeout-s` | `78` C / `300` s |
@@ -1541,13 +1542,21 @@ The probe sums named `P<number>` states into capped ticks and `NO_CLTM` and
 v1 replay, add the same `gpu_cltm` object to each timestamped temperature sample.
 If the source stores *interval* residencies, sum every interval before resampling.
 
-The guard uses the last cool preflight reading as the baseline so a historical
-cap cannot trip a new run. In flight, any positive capped delta trips
-`apple_gpu_cltm` (exit 4), even below the ramp arming temperature and even if
-the cap has already cleared by the next poll. The receipt gives the poll end
-(`at_s`), approximate interval length (`window_s`), the capped percentage,
-and both exact deltas (`gpu_cltm_delta`). `gpu_cltm_intervals` counts valid
-intervals in a replay or live node summary. A stalled, decreasing or missing
+By default the probe **records throttling and continues**. For comparisons that
+require an uncapped GPU, add `--thermal-on-gpu-cap stop` to stop the benchmark
+at the first poll showing new capped time (exit 4, reason `apple_gpu_cltm`).
+The same option works with `thermal replay`. Both policies enforce the
+temperature, ramp, and configured power ceilings. On a simultaneous cap and
+threshold crossing, `record` reports the threshold as the stop reason and
+`stop` reports the cap.
+
+The last cool preflight reading establishes the counter baseline. Even a cap
+that clears between polls adds ticks. Replay receipts and per-node live
+summaries give the number of valid intervals (`gpu_cltm_intervals`). When a cap
+was observed, `gpu_cltm_cap` gives the first affected poll (`first_at_s`), its
+window length (`first_window_s`), its exact capped and uncapped ticks
+(`first_delta`), and the count of affected polls (`capped_intervals`).
+Temperature-only sensors supply no cap observations. A stalled, decreasing or missing
 counter after a baseline follows the live sensor-error policy. Offline replay
 rejects the unmeasurable interval. Each labeled probe has its own baseline.
 Coverage ends at the last completed poll. A cap applies to the whole host,

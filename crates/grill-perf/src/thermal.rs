@@ -85,9 +85,27 @@ impl<'de> Deserialize<'de> for Milli {
     }
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuCapPolicy {
+    #[default]
+    Record,
+    Stop,
+}
+
+impl GpuCapPolicy {
+    fn is_record(&self) -> bool {
+        *self == Self::Record
+    }
+}
+
 #[derive(clap::Args, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
+    /// Record new Apple GPU capped time and continue, or stop on the first capped interval.
+    #[arg(long, value_enum, default_value = "record")]
+    #[serde(default, skip_serializing_if = "GpuCapPolicy::is_record")]
+    pub thermal_on_gpu_cap: GpuCapPolicy,
     /// Hottest temperature in C at which collection may start.
     #[arg(long, default_value = "78", value_name = "C")]
     pub thermal_preflight_max_c: Milli,
@@ -169,6 +187,28 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+/// First observed capped interval and number of affected polls for this sensor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuCapSummary {
+    pub first_at_s: Milli,
+    pub first_window_s: Milli,
+    pub first_delta: CltmCounters,
+    pub capped_intervals: u64,
+}
+
+impl fmt::Display for GpuCapSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "GPU_CLTM capped intervals: {}; first observed at {} s ({}).",
+            self.capped_intervals,
+            self.first_at_s,
+            self.first_delta.observation(Some(self.first_window_s))
+        )
+    }
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sample {
@@ -238,6 +278,8 @@ pub struct Receipt {
     pub max_power_w: Option<Milli>,
     #[serde(skip_serializing_if = "is_zero")]
     pub gpu_cltm_intervals: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_cltm_cap: Option<GpuCapSummary>,
     pub tripped: bool,
     pub trip_reason: Option<&'static str>,
     pub trip: Option<Trip>,
@@ -274,6 +316,7 @@ pub(super) struct Breaker<'a> {
     limits: &'a Limits,
     pub(super) samples: u64,
     pub(super) gpu_cltm_intervals: u64,
+    gpu_cltm_cap: Option<GpuCapSummary>,
     // A live node may have finished its last preflight poll before the run clock starts.
     previous_cltm: Option<(i64, CltmCounters)>,
     pub(super) sum: i128,
@@ -294,6 +337,7 @@ impl<'a> Breaker<'a> {
             limits,
             samples: 0,
             gpu_cltm_intervals: 0,
+            gpu_cltm_cap: None,
             previous_cltm,
             sum: 0,
             min: i64::MAX,
@@ -329,10 +373,21 @@ impl<'a> Breaker<'a> {
         if delta.capped_ticks == 0 {
             return Ok(None);
         }
+        let window_s = Milli(current_ms - previous_ms);
+        let cap = self.gpu_cltm_cap.get_or_insert(GpuCapSummary {
+            first_at_s: Milli(current_ms),
+            first_window_s: window_s,
+            first_delta: delta,
+            capped_intervals: 0,
+        });
+        cap.capped_intervals += 1;
+        if self.limits.thermal_on_gpu_cap == GpuCapPolicy::Record {
+            return Ok(None);
+        }
         let capped = i128::from(delta.capped_ticks);
         let percent = nearest(capped * 100_000, capped + i128::from(delta.uncapped_ticks));
         let mut result = trip(Reason::AppleGpuCltm, sample, percent, Milli(0), "%");
-        result.window_s = Some(Milli(current_ms - previous_ms));
+        result.window_s = Some(window_s);
         result.gpu_cltm_delta = Some(delta);
         Ok(Some(result))
     }
@@ -474,6 +529,7 @@ pub fn replay(limits: &Limits, samples: &[Sample]) -> Result<Receipt> {
             .map(|(delta, span)| nearest(i128::from(delta) * 1000, i128::from(span))),
         max_power_w: breaker.max_power.map(Milli),
         gpu_cltm_intervals: breaker.gpu_cltm_intervals,
+        gpu_cltm_cap: breaker.gpu_cltm_cap,
         tripped: tripped.is_some(),
         trip_reason: tripped.as_ref().map(|trip| trip.reason),
         trip: tripped,
@@ -543,6 +599,9 @@ fn human(receipt: &Receipt) -> String {
         OrNull(receipt.max_ramp_c_per_s),
         OrNull(receipt.max_power_w)
     ));
+    if let Some(cap) = receipt.gpu_cltm_cap {
+        text.push_str(&format!("{cap}\n"));
+    }
     text.push_str(&format!("Scope: {}\n", receipt.scope));
     text
 }

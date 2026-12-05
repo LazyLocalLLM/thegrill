@@ -1,6 +1,9 @@
 //! Live sensor backends, pre-flight cooldown gate and background in-flight
 //! monitoring for `run`, `baseline`, `check` and `capacity run`.
-use super::{Breaker, CltmCounters, Limits, Milli, Sample, Trip, is_zero, nearest};
+use super::{
+    Breaker, CltmCounters, GpuCapPolicy, GpuCapSummary, Limits, Milli, Sample, Trip, is_zero,
+    nearest,
+};
 use crate::{
     model::{OrNull, Result},
     process,
@@ -56,6 +59,9 @@ pub enum SensorErrorPolicy {
 
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct GuardArgs {
+    /// When a sensor reports new Apple GPU capped time, record it and continue (default), or stop.
+    #[arg(long, value_enum)]
+    pub thermal_on_gpu_cap: Option<GpuCapPolicy>,
     /// Enable live pre-flight cooldown gate and in-flight thermal/power breaker.
     #[arg(long)]
     pub thermal_guard: bool,
@@ -98,6 +104,7 @@ pub struct GuardArgs {
 impl GuardArgs {
     pub fn enabled(&self) -> bool {
         self.thermal_guard
+            || self.thermal_on_gpu_cap.is_some()
             || !self.thermal_sensor_cmd.is_empty()
             || self.thermal_poll_interval_s.is_some()
             || self.thermal_sensor_timeout_s.is_some()
@@ -116,6 +123,7 @@ impl GuardArgs {
             return Ok(None);
         }
         let limits = Limits {
+            thermal_on_gpu_cap: self.thermal_on_gpu_cap.unwrap_or_default(),
             thermal_preflight_max_c: self
                 .thermal_preflight_max_c
                 .unwrap_or(Milli(DEFAULT_PREFLIGHT_MAX_C)),
@@ -354,6 +362,8 @@ pub struct LiveTrip {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_cltm_cap: Option<GpuCapSummary>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub gpu_cltm_intervals: u64,
     pub label: String,
@@ -400,6 +410,7 @@ pub enum PreflightOutcome {
 }
 
 struct NodeOutcome {
+    gpu_cltm_cap: Option<GpuCapSummary>,
     gpu_cltm_intervals: u64,
     label: String,
     samples: u64,
@@ -416,6 +427,7 @@ impl NodeOutcome {
     fn summary(&self) -> NodeSummary {
         let observed = self.samples > 0;
         NodeSummary {
+            gpu_cltm_cap: self.gpu_cltm_cap,
             gpu_cltm_intervals: self.gpu_cltm_intervals,
             label: self.label.clone(),
             samples: self.samples,
@@ -477,6 +489,7 @@ impl LiveMonitor {
             .map(|(label, handle)| match handle.join() {
                 Ok(outcome) => outcome,
                 Err(_) => NodeOutcome {
+                    gpu_cltm_cap: None,
                     gpu_cltm_intervals: 0,
                     label,
                     samples: 0,
@@ -778,6 +791,7 @@ fn preflight_nodes(sensors: &[Box<dyn Sensor>], history: &[SensorPreflight]) -> 
         .iter()
         .zip(history)
         .map(|(sensor, node)| NodeOutcome {
+            gpu_cltm_cap: None,
             gpu_cltm_intervals: 0,
             label: sensor.label().to_owned(),
             samples: 0,
@@ -1158,6 +1172,7 @@ fn sensor_loop(
     }
 
     NodeOutcome {
+        gpu_cltm_cap: breaker.gpu_cltm_cap,
         gpu_cltm_intervals: breaker.gpu_cltm_intervals,
         label,
         samples: breaker.samples,
@@ -1275,5 +1290,10 @@ pub fn format_run_summary(receipt: &RunReceipt) -> String {
         OrNull(receipt.max_ramp_c_per_s),
         OrNull(receipt.max_power_w)
     ));
+    for node in &receipt.nodes {
+        if let Some(cap) = node.gpu_cltm_cap {
+            text.push_str(&format!("{}: {cap}\n", node.label));
+        }
+    }
     text
 }

@@ -616,11 +616,14 @@ fn run_with_flags(temp: &Temp, server: &Server, name: &str, wl: &Value, extra: &
 }
 
 fn slow_streaming(mut stream: TcpStream, _: usize, _: Value) {
-    header(&mut stream, "text/event-stream");
-    frame(
-        &mut stream,
-        json!({"id":"fixture","choices":[{"index":0,"delta":{"role":"assistant"}}]}),
+    // The guard may cancel before the server sends even the first event.
+    let start = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
     );
+    if stream.write_all(start.as_bytes()).is_err() {
+        return;
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if stream
